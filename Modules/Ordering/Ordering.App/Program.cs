@@ -1,8 +1,18 @@
+using Microsoft.AspNetCore.Mvc;
+using Ordering.App.Dto;
+using Ordering.App.Services;
+using Ordering.Contracts;
+using Shared.Messaging;
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container.
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
+
+// builder.Services.AddSingleton<IKafkaProducer, KafkaProducer>();
+builder.Services.AddProducer<OrderCreatedEvent>(
+    builder.Configuration.GetSection("Kafka:OrderCreated"));
 
 var app = builder.Build();
 
@@ -14,24 +24,34 @@ if (app.Environment.IsDevelopment())
 
 app.UseHttpsRedirection();
 
-var summaries = new[]
+app.MapPost("", async ([FromBody] CreateOrderRequest request, 
+    IOrderService orderService,
+    IKafkaProducer producer,
+    CancellationToken ct) =>
 {
-    "Freezing", "Bracing", "Chilly", "Cool", "Mild", "Warm", "Balmy", "Hot", "Sweltering", "Scorching"
-};
+    var order = await orderService.CreateOrderAsync(request, ct);
+    var @event = new IntegrationEvent<OrderCreatedEvent>("OrderCreatedEvent", new OrderCreatedEvent(order.Id, order.CustomerEmail, order.TotalAmount, order.CreatedAt));
+    await producer.PublishAsync("orders", @event);
+    return Results.CreatedAtRoute("", new { id = order.Id }, order);
+});
 
-app.MapGet("/weatherforecast", () =>
-    {
-        var forecast = Enumerable.Range(1, 5).Select(index =>
-                new WeatherForecast
-                (
-                    DateOnly.FromDateTime(DateTime.Now.AddDays(index)),
-                    Random.Shared.Next(-20, 55),
-                    summaries[Random.Shared.Next(summaries.Length)]
-                ))
-            .ToArray();
-        return forecast;
-    })
-    .WithName("GetWeatherForecast");
+app.MapPost("cancel/{id}", async ([FromRoute] Guid id, [FromBody] CancelOrderApiRequest request,
+    IOrderService orderService,
+    IKafkaProducer producer,
+    CancellationToken cancellationToken) =>
+{
+    var order = await orderService.GetOrderByIdAsync(id, cancellationToken);
+    var @event = new IntegrationEvent<OrderCancelledEvent>("OrderCancelledEvent", new OrderCancelledEvent(id, order.CustomerEmail, request.Reason));
+    Console.WriteLine("Publishing event");
+
+    await producer.PublishAsync("orders", @event);
+});
+
+app.MapGet("/{id}", ([FromRoute] Guid id, IOrderService orderService, CancellationToken ct) =>
+{
+    var order = orderService.GetOrderByIdAsync(id, ct);
+    return Results.Ok(order);
+});
 
 app.Run();
 
